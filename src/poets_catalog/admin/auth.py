@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import re
 import secrets
+import threading
 from datetime import datetime, timedelta, timezone
 
 from argon2 import PasswordHasher
@@ -21,6 +22,8 @@ SESSION_SECONDS = 8 * 60 * 60
 FAILED_LIMIT = 5
 LOCK_SECONDS = 15 * 60
 HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2)
+# 每次校验约占 64 MB 内存；同时只做一个，避免并发登录耗尽服务器内存。
+LOGIN_SLOT = threading.Lock()
 # 不暴露用户名是否存在：未知账号也执行一次真实 Argon2 验证。
 DUMMY_HASH = HASHER.hash(secrets.token_urlsafe(24))
 

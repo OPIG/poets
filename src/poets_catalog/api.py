@@ -1,4 +1,5 @@
 """只读 JSON API 与服务端页面的共同入口。"""
+import logging
 import os
 from contextlib import asynccontextmanager
 from uuid import UUID
@@ -6,10 +7,12 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.gzip import GZipMiddleware
+from psycopg.errors import QueryCanceled
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
-from .catalog import CatalogRepository, DEFAULT_PAGE_SIZE, FIELDS, GENRES, SearchIndexMissing
-from .db import engine
+from .catalog import CatalogRepository, CountsNotReady, DEFAULT_PAGE_SIZE, FIELDS, GENRES, SearchIndexMissing
+from .db import web_engine
 from .site import register_site_routes
 from .admin import register_admin
 
@@ -29,7 +32,7 @@ def create_app(db: Engine | None = None, mode: str | None = None, allow_test_cli
     selected_mode = mode or os.getenv("CATALOG_VIEW", "preview")
     if selected_mode not in {"preview", "public"}:
         raise ValueError("CATALOG_VIEW must be preview or public")
-    database = db or engine()
+    database = db or web_engine()
     catalog = CatalogRepository(database, selected_mode)
 
     @asynccontextmanager
@@ -75,6 +78,21 @@ def create_app(db: Engine | None = None, mode: str | None = None, allow_test_cli
         if item is None:
             raise HTTPException(404, "Work not found or not approved for publication")
         return item
+
+    def busy(request: Request, exc: Exception):
+        # 只记路径和原因，不记访客输入的关键词。
+        logging.getLogger("uvicorn.error").warning("暂时繁忙 %s %s：%s", request.method, request.url.path, type(exc).__name__)
+        return JSONResponse({"detail": "访问人数较多，请稍后再试"}, status_code=503,
+                            headers={"Retry-After": "5", "Cache-Control": "no-store"})
+
+    app.add_exception_handler(PoolTimeout, busy)
+    app.add_exception_handler(CountsNotReady, busy)
+
+    @app.exception_handler(OperationalError)
+    def query_canceled(request: Request, exc: OperationalError):
+        if isinstance(exc.orig, QueryCanceled):
+            return busy(request, exc.orig)
+        raise exc
 
     app.add_middleware(PublicGZip, minimum_size=800, compresslevel=5)
     register_site_routes(app, catalog)

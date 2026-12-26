@@ -5,7 +5,7 @@ import time
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
-from sqlalchemy import ARRAY, Text, and_, cast, column, func, or_, select, table
+from sqlalchemy import ARRAY, Text, and_, cast, column, func, or_, select, table, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, defer
 
@@ -61,6 +61,10 @@ COUNT_TTL_SECONDS = 300
 MARK_EVERY = 500
 
 
+class CountsNotReady(Exception):
+    """刚启动、数量还没算好，请访客稍后再试。"""
+
+
 class CountCache:
     """只缓存数量和翻页起点。过期后先返回旧值、由一个后台线程更新，避免多个访问同时重算拖垮数据库。"""
 
@@ -86,7 +90,9 @@ class CountCache:
 
     def get(self):
         if self._value is None:
-            self._lock.acquire()
+            # 不无限等待：占满线程会让其他页面也打不开。
+            if not self._lock.acquire(timeout=5):
+                raise CountsNotReady()
             if self._value is None:
                 self._refresh()
             else:
@@ -132,9 +138,16 @@ class CatalogRepository:
             return stmt.join(PUBLIC_VERSIONS, PUBLIC_VERSIONS.c.version_id == WorkVersion.id)
         return stmt
 
+    @staticmethod
+    def _allow_slow_count(session):
+        """统计每几分钟只有一个在跑；重启后硬盘缓存是冷的，给它更长时间。"""
+        session.execute(text("SET LOCAL statement_timeout = '120s'"))
+
     def _read_counts(self):
         """返回（各类别作品数，已索引版本数，版本总数）；公开模式只统计已审核作品。"""
         with Session(self.db) as session:
+            if self._counts:
+                self._allow_slow_count(session)
             counts = dict(session.execute(select(WorkSearch.genre, func.count())
                 .where(*self._listed()).group_by(WorkSearch.genre)).all())
             indexed = session.scalar(select(func.count()).select_from(WorkSearch)) or 0
@@ -145,6 +158,7 @@ class CatalogRepository:
         """数量之外，再返回各类别（含全部）每 MARK_EVERY 首的起点作品编号。"""
         marks = {}
         with Session(self.db) as session:
+            self._allow_slow_count(session)
             for name, partition in (("all", None), ("genre", WorkSearch.genre)):
                 position = func.row_number().over(partition_by=partition, order_by=WorkSearch.work_id)
                 listed = select(WorkSearch.genre, WorkSearch.work_id, position.label("n")).where(*self._listed()).subquery()

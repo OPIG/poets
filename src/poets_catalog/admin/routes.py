@@ -1,5 +1,6 @@
 """后台独立路由：显式 Bearer 鉴权、受控 CRUD、版本与权利审核。"""
 import hmac
+import inspect
 import os
 from pathlib import Path
 from datetime import datetime, timezone
@@ -27,6 +28,10 @@ ADMIN_TEMPLATES = Environment(loader=FileSystemLoader(Path(__file__).parent / "t
                               autoescape=select_autoescape(["html"]))
 
 
+# 必须先提交、后响应：否则提交时出错，管理员看到的却是“成功”。旧版 FastAPI 没有 scope 参数，本来就是先提交。
+BEFORE_RESPONSE = {"scope": "function"} if "scope" in inspect.signature(Depends).parameters else {}
+
+
 def register_admin(app, db: Engine) -> None:
     """未配置足够长度的密钥时完全不注册后台路由。"""
     allow_remote = os.getenv("ADMIN_ALLOW_REMOTE") == "1"
@@ -45,10 +50,13 @@ def register_admin(app, db: Engine) -> None:
         if request.headers.get("sec-fetch-site") == "cross-site":
             raise HTTPException(403, "跨站请求不可访问后台")
 
-    def guard(request: Request):
+    def local_only(request: Request):
         host = request.client.host if request.client else ""
         if not allow_remote and host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
             raise HTTPException(403, "后台仅允许本机访问")
+
+    def guard(request: Request):
+        local_only(request)
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             same_origin(request)
         with Session(db, join_transaction_mode="create_savepoint") as session:
@@ -81,12 +89,19 @@ def register_admin(app, db: Engine) -> None:
 
     @router.post("/api/login")
     def login(data: LoginInput, request: Request, response: Response):
+        local_only(request)
         same_origin(request)
-        with Session(db, join_transaction_mode="create_savepoint") as session, session.begin():
-            user = auth.authenticate(session, data.username, data.password)
-            if user is not None:
-                token, csrf, expires = auth.new_session(session, user)
-                username = user.username
+        # 不排队等待：占着线程等会让整个网站跟着变慢。
+        if not auth.LOGIN_SLOT.acquire(blocking=False):
+            raise HTTPException(429, "登录请求过多，请稍后再试", headers={"Retry-After": "3"})
+        try:
+            with Session(db, join_transaction_mode="create_savepoint") as session, session.begin():
+                user = auth.authenticate(session, data.username, data.password)
+                if user is not None:
+                    token, csrf, expires = auth.new_session(session, user)
+                    username = user.username
+        finally:
+            auth.LOGIN_SLOT.release()
         # 抛出异常前先提交事务，否则失败次数会被回滚。
         if user is None:
             raise HTTPException(401, "账号或密码错误，或账号暂时锁定")
@@ -103,7 +118,7 @@ def register_admin(app, db: Engine) -> None:
                 "expires_at": row.expires_at.isoformat()}
 
     @router.post("/api/logout", dependencies=[Depends(guard)])
-    def logout(request: Request, response: Response, current: Session = Depends(transaction)):
+    def logout(request: Request, response: Response, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         _, row = auth.require_session(current, request, mutation=True)
         row.revoked_at = datetime.now(timezone.utc)
         response.delete_cookie(auth.COOKIE_NAME, path="/admin", secure=allow_remote, httponly=True, samesite="strict")
@@ -130,12 +145,12 @@ def register_admin(app, db: Engine) -> None:
                  "license_note": row.license_note} for row in rows]
 
     @router.post("/api/sources", dependencies=[Depends(guard)])
-    def source_create(data: SourceInput, current: Session = Depends(transaction)):
+    def source_create(data: SourceInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         row = service.create_source(current, data)
         return {"id": row.id, "key": row.key}
 
     @router.put("/api/sources/{ident}", dependencies=[Depends(guard)])
-    def source_update(ident: int, data: SourceInput, current: Session = Depends(transaction)):
+    def source_update(ident: int, data: SourceInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         row = service.update_source(current, ident, data)
         return {"id": row.id, "key": row.key}
 
@@ -193,33 +208,33 @@ def register_admin(app, db: Engine) -> None:
                 "biographies": biographies}
 
     @router.post("/api/authors", dependencies=[Depends(guard)])
-    def author_create(data: AuthorInput, current: Session = Depends(transaction)):
+    def author_create(data: AuthorInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         author = service.create_author(current, data)
         return {"id": author.id, "public_id": str(author.public_id)}
 
     @router.put("/api/authors/{ident}", dependencies=[Depends(guard)])
-    def author_update(ident: int, data: AuthorInput, current: Session = Depends(transaction)):
+    def author_update(ident: int, data: AuthorInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         author = service.update_author(current, ident, data)
         return {"id": author.id, "public_id": str(author.public_id)}
 
     @router.delete("/api/authors/{ident}", dependencies=[Depends(guard)])
-    def author_archive(ident: int, current: Session = Depends(transaction)):
+    def author_archive(ident: int, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         service.archive_author(current, ident)
         return {"id": ident, "status": "archived"}
 
     @router.post("/api/authors/{ident}/restore", dependencies=[Depends(guard)])
-    def author_restore(ident: int, current: Session = Depends(transaction)):
+    def author_restore(ident: int, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         author = service.restore_author(current, ident)
         return {"id": author.id, "status": author.identity_status}
 
     @router.post("/api/authors/{ident}/biographies", dependencies=[Depends(guard)])
-    def biography_create(ident: int, data: BiographyInput, current: Session = Depends(transaction)):
+    def biography_create(ident: int, data: BiographyInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         bio = service.create_biography(current, ident, data)
         return {"id": bio.id, "material_id": bio.material_id}
 
     @router.post("/api/authors/{ident}/biographies/{biography_id}/revisions", dependencies=[Depends(guard)])
     def biography_revise(ident: int, biography_id: int, data: BiographyInput,
-                         current: Session = Depends(transaction)):
+                         current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         biography = service.create_biography(current, ident, data, revises_biography_id=biography_id)
         return {"id": biography.id, "material_id": biography.material_id,
                 "revises_biography_id": biography.revises_biography_id}
@@ -256,22 +271,22 @@ def register_admin(app, db: Engine) -> None:
                               "tags": v.tags, "prologue": v.prologue, "material_id": v.material_id} for v in versions]}
 
     @router.post("/api/works", dependencies=[Depends(guard)])
-    def work_create(data: WorkInput, current: Session = Depends(transaction)):
+    def work_create(data: WorkInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         work = service.create_work(current, data)
         return {"id": work.id, "public_id": str(work.public_id)}
 
     @router.put("/api/works/{ident}", dependencies=[Depends(guard)])
-    def work_revise(ident: int, data: WorkInput, current: Session = Depends(transaction)):
+    def work_revise(ident: int, data: WorkInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         work = service.revise_work(current, ident, data)
         return {"id": work.id, "public_id": str(work.public_id)}
 
     @router.delete("/api/works/{ident}", dependencies=[Depends(guard)])
-    def work_archive(ident: int, current: Session = Depends(transaction)):
+    def work_archive(ident: int, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         service.archive_work(current, ident)
         return {"id": ident, "status": "archived"}
 
     @router.post("/api/works/{ident}/restore", dependencies=[Depends(guard)])
-    def work_restore(ident: int, current: Session = Depends(transaction)):
+    def work_restore(ident: int, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         service.archive_work(current, ident, restore=True)
         return {"id": ident, "status": "normal", "review_required": True}
 
@@ -311,30 +326,30 @@ def register_admin(app, db: Engine) -> None:
                 "pinyin": pinyin, "dates": dates}
 
     @router.post("/api/works/{ident}/commentaries", dependencies=[Depends(guard)])
-    def commentary_create(ident: int, data: CommentaryInput, current: Session = Depends(transaction)):
+    def commentary_create(ident: int, data: CommentaryInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         item = service.create_commentary(current, ident, data)
         return {"id": item.id, "material_id": item.material_id}
 
     @router.post("/api/works/{ident}/translations", dependencies=[Depends(guard)])
-    def translation_create(ident: int, data: TranslationInput, current: Session = Depends(transaction)):
+    def translation_create(ident: int, data: TranslationInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         item = service.create_translation(current, ident, data)
         return {"id": item.id, "material_id": item.material_id}
 
     @router.post("/api/works/{ident}/commentaries/{item_id}/revisions", dependencies=[Depends(guard)])
     def commentary_revise(ident: int, item_id: int, data: CommentaryInput,
-                          current: Session = Depends(transaction)):
+                          current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         item = service.create_commentary(current, ident, data, revises_id=item_id)
         return {"id": item.id, "material_id": item.material_id, "revises_id": item.revises_id}
 
     @router.post("/api/works/{ident}/translations/{item_id}/revisions", dependencies=[Depends(guard)])
     def translation_revise(ident: int, item_id: int, data: TranslationInput,
-                           current: Session = Depends(transaction)):
+                           current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         item = service.create_translation(current, ident, data, revises_id=item_id)
         return {"id": item.id, "material_id": item.material_id, "revises_id": item.revises_id}
 
     @router.post("/api/works/{ident}/pinyin/{item_id}/revisions", dependencies=[Depends(guard)])
     def pinyin_revise(ident: int, item_id: int, data: PinyinInput,
-                      current: Session = Depends(transaction)):
+                      current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         item = service.create_pinyin(current, ident, data, revises_id=item_id)
         return {"id": item.id, "material_id": item.material_id, "revises_id": item.revises_id}
 
@@ -430,12 +445,12 @@ def register_admin(app, db: Engine) -> None:
                             for r in reviews]}
 
     @router.delete("/api/materials/{ident}", dependencies=[Depends(guard)])
-    def material_withdraw(ident: int, current: Session = Depends(transaction)):
+    def material_withdraw(ident: int, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         material = service.withdraw_material(current, ident)
         return {"id": material.id, "status": material.workflow_status}
 
     @router.post("/api/materials/{ident}/reviews", dependencies=[Depends(guard)])
-    def material_review(ident: int, data: ReviewInput, current: Session = Depends(transaction)):
+    def material_review(ident: int, data: ReviewInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         review = service.review_material(current, ident, data)
         return {"id": review.id, "decision": review.decision, "material_id": ident}
 
@@ -479,7 +494,7 @@ def register_admin(app, db: Engine) -> None:
         return attribution_view(service.require(current, AuthorAttribution, ident), current, detail=True)
 
     @router.put("/api/attributions/{ident}", dependencies=[Depends(guard)])
-    def attribution_match(ident: int, author_id: int | None = None, current: Session = Depends(transaction)):
+    def attribution_match(ident: int, author_id: int | None = None, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         row = service.bind_attribution(current, ident, author_id)
         return {"id": row.id, "author_id": row.author_id, "match_status": row.match_status}
 
@@ -493,12 +508,12 @@ def register_admin(app, db: Engine) -> None:
                  "review_status": row.review_status, "is_preferred": row.is_preferred} for row in rows]
 
     @router.post("/api/works/{ident}/dates", dependencies=[Depends(guard)])
-    def work_date_create(ident: int, data: WorkDateInput, current: Session = Depends(transaction)):
+    def work_date_create(ident: int, data: WorkDateInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         row = service.save_work_date(current, ident, data)
         return {"id": row.id}
 
     @router.put("/api/works/{ident}/dates/{date_id}", dependencies=[Depends(guard)])
-    def work_date_update(ident: int, date_id: int, data: WorkDateInput, current: Session = Depends(transaction)):
+    def work_date_update(ident: int, date_id: int, data: WorkDateInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         row = service.save_work_date(current, ident, data, date_id)
         return {"id": row.id}
 
@@ -512,27 +527,27 @@ def register_admin(app, db: Engine) -> None:
                  "source_id": row.source_id, "review_status": row.review_status} for row in rows]
 
     @router.post("/api/authors/{ident}/events", dependencies=[Depends(guard)])
-    def author_event_create(ident: int, data: AuthorEventInput, current: Session = Depends(transaction)):
+    def author_event_create(ident: int, data: AuthorEventInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         row = service.save_author_event(current, ident, data)
         return {"id": row.id}
 
     @router.put("/api/authors/{ident}/events/{event_id}", dependencies=[Depends(guard)])
-    def author_event_update(ident: int, event_id: int, data: AuthorEventInput, current: Session = Depends(transaction)):
+    def author_event_update(ident: int, event_id: int, data: AuthorEventInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         row = service.save_author_event(current, ident, data, event_id)
         return {"id": row.id}
 
     @router.delete("/api/works/{ident}/dates/{date_id}", dependencies=[Depends(guard)])
-    def work_date_retire(ident: int, date_id: int, current: Session = Depends(transaction)):
+    def work_date_retire(ident: int, date_id: int, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         service.retire_work_date(current, ident, date_id)
         return {"id": date_id, "status": "rejected"}
 
     @router.delete("/api/authors/{ident}/events/{event_id}", dependencies=[Depends(guard)])
-    def author_event_retire(ident: int, event_id: int, current: Session = Depends(transaction)):
+    def author_event_retire(ident: int, event_id: int, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         service.retire_author_event(current, ident, event_id)
         return {"id": event_id, "status": "rejected"}
 
     @router.post("/api/works/{ident}/pinyin", dependencies=[Depends(guard)])
-    def pinyin_create(ident: int, data: PinyinInput, current: Session = Depends(transaction)):
+    def pinyin_create(ident: int, data: PinyinInput, current: Session = Depends(transaction, **BEFORE_RESPONSE)):
         row = service.create_pinyin(current, ident, data)
         return {"id": row.id, "material_id": row.material_id}
 

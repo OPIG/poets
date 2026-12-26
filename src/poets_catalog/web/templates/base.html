@@ -6,7 +6,17 @@
   <meta name="theme-color" content="#f6f3ec">
   <title>{{ title }}</title>
   <meta name="description" content="{{ description }}">
+  <meta name="keywords" content="{{ keywords }}">
   <meta name="robots" content="{{ robots }}">
+  {% include "icons.html" %}
+  <meta property="og:type" content="{{ og_type }}">
+  <meta property="og:site_name" content="诗卷">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:title" content="{{ title }}">
+  <meta property="og:description" content="{{ description }}">
+  {% if canonical %}<meta property="og:url" content="{{ canonical }}">
+  <meta property="og:image" content="{{ site_url }}/static/icons/logo-512.png">{% endif %}
+  <meta name="twitter:card" content="summary">
   {% if canonical %}<link rel="canonical" href="{{ canonical }}">{% endif %}
   <link rel="stylesheet" href="{{ css_url }}">
   <script src="{{ js_url }}" defer></script>

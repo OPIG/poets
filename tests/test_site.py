@@ -71,11 +71,21 @@ def test_public_html_only_indexes_approved_work(monkeypatch):
                 assert detail.status_code == 200
                 assert '<link rel="canonical" href="https://poetry.example/works/' in detail.text
                 assert 'application/ld+json' in detail.text
+                assert "<title>春日原文 - " in detail.text
+                assert '<meta name="keywords" content="春日,春日原文,' in detail.text
+                assert '<meta property="og:type" content="article">' in detail.text
                 assert "春風吹柳。" in detail.text
                 listing = client.get("/")
                 assert f'/works/{work.public_id}' in listing.text
                 assert "春日" in listing.text
                 assert 'noindex,nofollow' not in listing.text
+                assert "<title>诗卷 - 唐诗、宋诗、宋词" in listing.text and '"@type": "WebSite"' in listing.text
+                assert '<meta property="og:image" content="https://poetry.example/static/icons/logo-512.png">' in listing.text
+                for path, kind in (("/favicon.ico", "image/x-icon"), ("/static/icons/favicon.svg", "image/svg+xml"),
+                                   ("/static/icons/logo-512.png", "image/png")):
+                    icon = client.get(path)
+                    assert icon.status_code == 200 and icon.headers["content-type"].startswith(kind)
+                assert 'href="/favicon.ico"' in listing.text and 'href="/favicon.ico"' in client.get("/admin").text
                 assert "Sitemap: https://poetry.example/sitemap.xml" in client.get("/robots.txt").text
                 assert f"/works/{work.public_id}" in client.get("/sitemaps/works-1.xml").text
                 assert '<meta name="robots" content="noindex,nofollow">' in client.get("/search?q=春日").text

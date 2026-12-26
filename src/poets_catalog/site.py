@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from markupsafe import Markup, escape
@@ -21,6 +21,7 @@ TEMPLATES = Environment(loader=FileSystemLoader(WEB_ROOT / "templates"),
                         autoescape=select_autoescape(["html", "xml"]))
 PAGE_SIZE = DEFAULT_PAGE_SIZE
 SITEMAP_SIZE = 10_000
+KEYWORDS = "唐诗,宋诗,宋词,古诗词,诗词大全,诗词检索,古诗词原文,中华诗词"
 
 
 def bundle_css() -> str:
@@ -94,9 +95,16 @@ def register_site_routes(app: FastAPI, catalog: CatalogRepository) -> None:
                     "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"})
         raise HTTPException(404)
 
-    def context(request: Request, title: str, description: str, *, canonical_path: str | None = None):
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon():
+        return FileResponse(WEB_ROOT / "static/icons/favicon.ico", media_type="image/x-icon",
+                            headers={"Cache-Control": "public, max-age=86400"})
+
+    def context(request: Request, title: str, description: str, *, canonical_path: str | None = None,
+                keywords: str = KEYWORDS, og_type: str = "website"):
         base = public_base_url() if catalog.mode == "public" else None
         return {"request": request, "title": title, "description": description,
+                "keywords": keywords, "og_type": og_type,
                 "mode": catalog.mode, "canonical": base + canonical_path if base and canonical_path else None,
                 "robots": "index,follow" if base and canonical_path else "noindex,nofollow",
                 "genres": GENRES, "search_fields": [
@@ -111,10 +119,15 @@ def register_site_routes(app: FastAPI, catalog: CatalogRepository) -> None:
             results = catalog.search(size=PAGE_SIZE)
         except SearchIndexMissing as exc:
             raise HTTPException(503, "请先运行 poets-import reindex") from exc
-        data = context(request, "诗卷 · 中华诗词典藏", "浏览唐诗、宋诗与宋词，按作者、诗题和标签检索古典作品。",
+        data = context(request, "诗卷 - 唐诗、宋诗、宋词原文在线阅读与检索",
+                       f"诗卷收录 {metadata['total']:,} 首唐诗、宋诗与宋词原文，可按作者、诗词名和标签检索，免费在线阅读。",
                        canonical_path="/" if catalog.mode == "public" else None)
         data.update(metadata=metadata, results=results, q="", field="all", genre="all", page=1,
-                    heading="全部作品 · 浏览馆藏", current_field="综合检索", current_genre="全部作品")
+                    heading="全部作品 · 浏览馆藏", current_field="综合检索", current_genre="全部作品",
+                    json_ld={"@context": "https://schema.org", "@type": "WebSite", "name": "诗卷",
+                             "alternateName": "诗卷 · 中华诗词典藏", "url": data["canonical"],
+                             "description": data["description"], "inLanguage": "zh-CN"}
+                    if data["canonical"] else None)
         return render("catalog.html", data)
 
     @app.get("/search", response_class=HTMLResponse, include_in_schema=False)
@@ -141,9 +154,12 @@ def register_site_routes(app: FastAPI, catalog: CatalogRepository) -> None:
             raise HTTPException(404, "作品不存在或尚未获准公开")
         category = GENRES[item["genre"]]
         teaser = " ".join(item["paragraphs"][:2])[:115]
-        data = context(request, f"{item['title']} - {item['author']} · 诗卷",
+        data = context(request, f"{item['title']}原文 - {item['author']} - {category} · 诗卷",
                        f"{item['author']}《{item['title']}》原文。{teaser}",
-                       canonical_path=f"/works/{public_id}" if catalog.mode == "public" else None)
+                       canonical_path=f"/works/{public_id}" if catalog.mode == "public" else None,
+                       keywords=",".join(dict.fromkeys([item["title"], f"{item['title']}原文", item["author"],
+                                                        f"{item['author']}的诗词", category, *item["tags"][:5]])),
+                       og_type="article")
         data.update(item=item, category=category,
                     json_ld={"@context": "https://schema.org", "@type": "CreativeWork",
                                         "name": item["title"], "author": {"@type": "Person", "name": item["author"]},

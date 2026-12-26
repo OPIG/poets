@@ -375,6 +375,9 @@ def reindex(batch_size: int = 500):
                 added += len(values)
                 last_id = rows[-1][0]
                 LOG.info("search index: through version=%d, indexed=%d", last_id, added)
+        # 顺带校正目录表：以作品、版本与审核的当前状态为准。
+        with db.begin() as conn:
+            conn.execute(text("SELECT sync_work_search(ARRAY(SELECT work_version_id FROM work_searches ORDER BY 1))"))
         return {"indexed": added}
     finally:
         db.dispose()

@@ -1,6 +1,8 @@
 """服务端渲染的阅读站：HTML 首屏、独立作品 URL、搜索页及受版权门禁约束的 SEO 入口。"""
+import hashlib
 import math
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlencode
 from uuid import UUID
@@ -9,14 +11,46 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
+from markupsafe import Markup, escape
 
 from .catalog import CatalogRepository, DEFAULT_PAGE_SIZE, FIELDS, GENRES, SearchIndexMissing
+from .importer import normalize
 
 WEB_ROOT = Path(__file__).resolve().parent / "web"
 TEMPLATES = Environment(loader=FileSystemLoader(WEB_ROOT / "templates"),
                         autoescape=select_autoescape(["html", "xml"]))
 PAGE_SIZE = DEFAULT_PAGE_SIZE
 SITEMAP_SIZE = 10_000
+
+
+def bundle_css() -> str:
+    """把入口文件引用的各层样式合成一份，浏览器只需请求一次，不必逐层等待。"""
+    folder = WEB_ROOT / "static" / "css"
+    names = re.findall(r'@import url\("\./([\w-]+\.css)"\);', (folder / "site.css").read_text("utf-8"))
+    css = "\n".join((folder / name).read_text("utf-8") for name in names)
+    return re.sub(r"\s+", " ", re.sub(r"/\*.*?\*/", "", css, flags=re.S)).strip()
+
+
+# 文件名带内容摘要：内容不变就一直用浏览器缓存，更新后地址自动改变。
+ASSETS = {}
+for _name, _type, _body in (("site.css", "text/css", bundle_css()),
+                            ("site.js", "text/javascript", (WEB_ROOT / "static/js/site.js").read_text("utf-8"))):
+    _stem, _suffix = _name.split(".")
+    ASSETS[_name] = (f"{_stem}.{hashlib.sha256(_body.encode()).hexdigest()[:12]}.{_suffix}", _type, _body)
+
+
+def highlight(value: str, query: str, active: bool = True):
+    """标出命中的字；繁简转换后长度变化时无法逐字对应，保持原样。"""
+    word, plain = normalize(query.strip()), normalize(value)
+    start = plain.find(word) if active and word and len(plain) == len(value) else -1
+    if start < 0:
+        return value
+    end = start + len(word)
+    return Markup("{}<mark>{}</mark>{}").format(escape(value[:start]), value[start:end], value[end:])
+
+
+TEMPLATES.globals.update(highlight=highlight, css_url=f"/assets/{ASSETS['site.css'][0]}",
+                         js_url=f"/assets/{ASSETS['site.js'][0]}")
 
 
 def public_base_url() -> str | None:
@@ -33,15 +67,32 @@ def search_url(q: str = "", field: str = "all", genre: str = "all", page: int = 
     return "/search?" + urlencode(params)
 
 
-def render(name: str, context: dict, status_code: int = 200) -> HTMLResponse:
-    """Jinja 自动转义原始作者、标题及正文，防止底本内容成为 HTML。"""
-    return HTMLResponse(TEMPLATES.get_template(name).render(**context), status_code=status_code,
-                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+def render(name: str, context: dict, status_code: int = 200) -> Response:
+    """Jinja 自动转义原始作者、标题及正文，防止底本内容成为 HTML。
+
+    no-cache 要求浏览器每次打开都来核对，撤回授权立即生效；内容没变时只回 304。
+    只有点“后退”时，浏览器可能直接恢复访客刚看过的页面。
+    """
+    html = TEMPLATES.get_template(name).render(**context)
+    tag = f'W/"{hashlib.sha256(html.encode()).hexdigest()[:20]}"'
+    headers = {"Cache-Control": "private, no-cache", "ETag": tag, "X-Content-Type-Options": "nosniff"}
+    known = {item.strip() for item in context["request"].headers.get("if-none-match", "").split(",")}
+    if status_code == 200 and tag in known:
+        return Response(status_code=304, headers=headers)
+    return HTMLResponse(html, status_code=status_code, headers=headers)
 
 
 def register_site_routes(app: FastAPI, catalog: CatalogRepository) -> None:
     """将页面和 API 挂到同一 FastAPI 应用，共享本机限制及公开权利策略。"""
     app.mount("/static", StaticFiles(directory=WEB_ROOT / "static"), name="static")
+
+    @app.get("/assets/{name}", include_in_schema=False)
+    def asset(name: str):
+        for current, media_type, body in ASSETS.values():
+            if name == current:
+                return Response(body, media_type=media_type, headers={
+                    "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"})
+        raise HTTPException(404)
 
     def context(request: Request, title: str, description: str, *, canonical_path: str | None = None):
         base = public_base_url() if catalog.mode == "public" else None

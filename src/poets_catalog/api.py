@@ -1,15 +1,27 @@
 """只读 JSON API 与服务端页面的共同入口。"""
 import os
+from contextlib import asynccontextmanager
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from starlette.middleware.gzip import GZipMiddleware
 from sqlalchemy.engine import Engine
 
 from .catalog import CatalogRepository, DEFAULT_PAGE_SIZE, FIELDS, GENRES, SearchIndexMissing
 from .db import engine
 from .site import register_site_routes
 from .admin import register_admin
+
+
+class PublicGZip(GZipMiddleware):
+    """压缩公开页面；后台响应含会话校验值，不压缩以免被体积差异推测。"""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith("/admin"):
+            await self.app(scope, receive, send)
+        else:
+            await super().__call__(scope, receive, send)
 
 
 def create_app(db: Engine | None = None, mode: str | None = None, allow_test_client: bool = False) -> FastAPI:
@@ -19,7 +31,13 @@ def create_app(db: Engine | None = None, mode: str | None = None, allow_test_cli
         raise ValueError("CATALOG_VIEW must be preview or public")
     database = db or engine()
     catalog = CatalogRepository(database, selected_mode)
-    app = FastAPI(title="诗卷 · 诗词检索", version="0.2.0")
+
+    @asynccontextmanager
+    async def lifespan(_):
+        catalog.warm_up()
+        yield
+
+    app = FastAPI(title="诗卷 · 诗词检索", version="0.3.0", lifespan=lifespan)
 
     @app.middleware("http")
     async def local_preview_only(request: Request, call_next):
@@ -58,6 +76,7 @@ def create_app(db: Engine | None = None, mode: str | None = None, allow_test_cli
             raise HTTPException(404, "Work not found or not approved for publication")
         return item
 
+    app.add_middleware(PublicGZip, minimum_size=800, compresslevel=5)
     register_site_routes(app, catalog)
     register_admin(app, database)
     return app

@@ -25,7 +25,7 @@
     <div class="search-panel-heading"><strong>检索诗词</strong><span>关键词、范围与类别共同筛选结果</span></div>
     <form class="search-box" action="/search" method="get" role="search">
       <span class="search-icon" aria-hidden="true">⌕</span>
-      <input aria-label="检索关键词" type="search" name="q" value="{{ q }}" maxlength="80" placeholder="输入作者、诗词名或标签…">
+      <input id="q" aria-label="检索关键词" type="search" enterkeyhint="search" autocomplete="off" name="q" value="{{ q }}" maxlength="80" placeholder="输入作者、诗词名或标签…">
       <label class="field-filter" for="search-field"><span>范围</span>
         <select id="search-field" name="field">{% for key, label in search_fields %}<option value="{{ key }}" {% if field == key %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
       </label>
@@ -45,7 +45,7 @@
     {% for item in results['items'] %}
     <a class="poem-card" href="/works/{{ item.id }}">
       <div class="card-top"><span class="card-genre">{{ genres[item.genre] }}</span><span class="card-index">{{ '%03d' | format((page - 1) * results.size + loop.index) }}</span></div>
-      <h3>{{ item.title }}</h3><div class="card-author"><span class="card-author-line"></span>{{ item.author }}</div>
+      <h3 title="{{ item.title }}">{{ highlight(item.title, q, field in ("all", "title")) }}</h3><div class="card-author"><span class="card-author-line"></span>{{ highlight(item.author, q, field in ("all", "author")) }}</div>
       <p class="card-excerpt">{{ item.excerpt or '此作暂未收录正文。' }}</p>
       <div class="card-footer"><div class="card-tags">{% if item.tags %}<small>标签</small>{% endif %}{% for tag in item.tags[:2] %}<span>{{ tag }}</span>{% endfor %}</div><span class="read-more">阅读全文 →</span></div>
     </a>
@@ -56,7 +56,11 @@
   {% if pages > 1 %}<nav class="pagination" aria-label="结果分页">
     {% if page > 1 %}<a href="{{ search_url(q, field, genre, page - 1) }}">‹ 上一页</a>{% else %}<span class="disabled">‹ 上一页</span>{% endif %}
     <span>第 <strong>{{ page }}</strong> / {{ '{:,}'.format(pages) }} 页</span>
-    {% if page < pages %}<a href="{{ search_url(q, field, genre, page + 1) }}">下一页 ›</a>{% endif %}
+    {% if page < pages and page < 10000 %}<a href="{{ search_url(q, field, genre, page + 1) }}">下一页 ›</a>{% endif %}
+    <form class="page-jump" action="/search" method="get">
+      <input type="hidden" name="q" value="{{ q }}"><input type="hidden" name="field" value="{{ field }}"><input type="hidden" name="genre" value="{{ genre }}">
+      <label>跳到 <input type="number" name="page" min="1" max="{{ [pages, 10000] | min }}" inputmode="numeric" required aria-label="页码"> 页</label><button type="submit">前往</button>
+    </form>
   </nav>{% endif %}
 </section>
 <section class="closing" id="about"><div class="page-width closing-inner"><div><span class="section-kicker">ABOUT THE COLLECTION</span><h2>让古典，不止于书页。</h2><p>以结构化的方式保存诗词原貌，以更轻盈的方式走近千年文心。<br>每一篇作品都保留来源线索，等待审慎校对与继续完善。</p></div><div class="closing-calligraphy" aria-hidden="true">读<br>诗</div></div></section>

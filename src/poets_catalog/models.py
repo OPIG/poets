@@ -7,7 +7,7 @@ from datetime import datetime
 from uuid import UUID as PythonUUID
 from typing import Any
 from sqlalchemy import (
-    BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Index,
+    BigInteger, Boolean, CheckConstraint, DateTime, FetchedValue, ForeignKey, Index,
     Integer, String, Text, UniqueConstraint, func, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -130,8 +130,7 @@ class WorkVersion(Base):
     imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     __table_args__ = (UniqueConstraint("work_id", "version_number"),
                       Index("uq_current_work_version", "work_id", unique=True, postgresql_where=text("is_current")),
-                      Index("ix_work_version_source_locator", "source_path", "source_index"),
-                      Index("ix_work_version_search_trgm", "search_text", postgresql_using="gin", postgresql_ops={"search_text": "gin_trgm_ops"}))
+                      Index("ix_work_version_source_locator", "source_path", "source_index"))
 
 
 class WorkParagraph(Base):
@@ -266,16 +265,29 @@ class RightsReview(Base):
 
 
 class WorkSearch(Base):
-    """独立的归一化索引，避免修改庞大的不可变原文版本行。"""
+    """目录表：列表、搜索与计数只读这张窄表，不碰庞大的原文与审核表。
+
+    后四列由数据库触发器随作品、版本、材料和审核同步，程序不要直接写入。
+    """
     __tablename__ = "work_searches"
     work_version_id: Mapped[int] = mapped_column(ForeignKey("work_versions.id"), primary_key=True)
     normalized_author: Mapped[str] = mapped_column(Text)
     normalized_title: Mapped[str] = mapped_column(Text)
     normalized_tags: Mapped[str] = mapped_column(Text)
+    work_id: Mapped[int] = mapped_column(BigInteger, FetchedValue())
+    genre: Mapped[str] = mapped_column(String(20), FetchedValue())
+    # 当前版本且作品未归档。
+    is_listed: Mapped[bool] = mapped_column(Boolean, FetchedValue())
+    # 公开授权的截止时间：长期有效为 infinity，未获准为空。infinity 不能转成 Python 时间，只在 SQL 中比较，不要读出。
+    public_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), FetchedValue())
     __table_args__ = (
-        Index("ix_work_search_author_trgm", "normalized_author", postgresql_using="gin", postgresql_ops={"normalized_author": "gin_trgm_ops"}),
-        Index("ix_work_search_title_trgm", "normalized_title", postgresql_using="gin", postgresql_ops={"normalized_title": "gin_trgm_ops"}),
-        Index("ix_work_search_tags_trgm", "normalized_tags", postgresql_using="gin", postgresql_ops={"normalized_tags": "gin_trgm_ops"}),
+        Index("ix_work_search_author_grams", text("char_grams(normalized_author)"), postgresql_using="gin"),
+        Index("ix_work_search_title_grams", text("char_grams(normalized_title)"), postgresql_using="gin"),
+        Index("ix_work_search_tags_grams", text("char_grams(normalized_tags)"), postgresql_using="gin"),
+        Index("ix_work_search_listing", "work_id", postgresql_where=text("is_listed"),
+              postgresql_include=["work_version_id", "genre", "public_until"]),
+        Index("ix_work_search_genre_listing", "genre", "work_id", postgresql_where=text("is_listed"),
+              postgresql_include=["work_version_id", "public_until"]),
     )
 
 

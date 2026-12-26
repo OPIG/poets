@@ -185,10 +185,12 @@ def archive_work(session: Session, ident: int, restore: bool = False):
         raise HTTPException(409, "作品未归档，无需恢复")
     if not restore and work.identity_status == "archived":
         raise HTTPException(409, "作品已归档，请使用恢复操作")
+    # 先锁材料再改作品，与审核的加锁顺序一致，避免两边同时操作时互相等待。
+    materials = session.scalars(select(Material).where(Material.id.in_(
+        select(WorkVersion.material_id).where(WorkVersion.work_id == work.id)))
+        .order_by(Material.id).with_for_update()).all()
     work.identity_status = "normal" if restore else "archived"
-    versions = session.scalars(select(WorkVersion).where(WorkVersion.work_id == work.id)).all()
-    for version in versions:
-        material = require(session, Material, version.material_id)
+    for material in materials:
         material.workflow_status = "staged" if restore else "withdrawn"
     audit(session, "restore" if restore else "archive", "work", ident)
     return work

@@ -1,0 +1,199 @@
+/* 交互反馈：打开进度、键盘焦点、命中高亮、阅读工具。没有脚本时页面照常可用。 */
+@view-transition {
+  navigation: auto;
+}
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.16s;
+}
+[hidden] {
+  display: none !important;
+}
+a,
+button,
+summary {
+  touch-action: manipulation;
+}
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 2px solid #426d59;
+  outline-offset: 2px;
+}
+main:focus {
+  outline: 0;
+}
+.search-box:focus-within {
+  border-color: #6e9a83;
+  box-shadow: 0 0 0 3px #6e9a8333;
+}
+.search-box input:focus-visible {
+  outline: 0;
+}
+.skip-link {
+  position: absolute;
+  left: 12px;
+  top: -60px;
+  z-index: 60;
+  padding: 10px 16px;
+  background: var(--ink);
+  color: #fff;
+}
+.skip-link:focus {
+  top: 12px;
+}
+.load-bar {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 70;
+  height: 3px;
+  background: #b49b6c;
+  transform-origin: left;
+  animation: load-bar 6s cubic-bezier(0.1, 0.8, 0.2, 1) forwards;
+}
+@keyframes load-bar {
+  from {
+    transform: scaleX(0.08);
+  }
+  to {
+    transform: scaleX(0.92);
+  }
+}
+.nav-search kbd {
+  margin-left: 4px;
+  padding: 1px 6px;
+  border: 1px solid #cfdacf;
+  border-radius: 3px;
+  background: #fffdf9;
+  font: inherit;
+  font-size: 11px;
+}
+mark {
+  background: #f3e3bd;
+  color: inherit;
+  padding: 0 1px;
+}
+.poem-card:active {
+  transform: translateY(-1px);
+  background: #fbfcf9;
+}
+.pagination {
+  flex-wrap: wrap;
+}
+.page-jump {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #4e6954;
+}
+.page-jump input[type="number"] {
+  width: 72px;
+  padding: 9px 8px;
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  text-align: center;
+}
+.page-jump button,
+.reading-tools button {
+  border: 1px solid var(--line);
+  background: #fff;
+  color: var(--ink);
+  padding: 10px 14px;
+  font-size: 12px;
+}
+.page-jump button:hover,
+.reading-tools button:hover {
+  background: #edf2eb;
+}
+.reading-tools {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-bottom: 22px;
+}
+.reading-sheet .poem-body {
+  font-size: calc(19px * var(--reading-scale, 1));
+}
+.reading-next {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 24px;
+}
+.to-top {
+  position: fixed;
+  right: max(18px, env(safe-area-inset-right));
+  bottom: max(22px, env(safe-area-inset-bottom));
+  z-index: 30;
+  width: 44px;
+  height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: #fffefa;
+  color: var(--ink);
+  box-shadow: 0 8px 20px #24433322;
+}
+@media (min-width: 1051px) {
+  .reading-next {
+    max-width: 1100px;
+    margin-inline: auto;
+  }
+  .reading-next .back-to-catalog {
+    margin-inline: 0;
+  }
+}
+@media (max-width: 700px) {
+  /* 小于 16px 的输入框会让 iPhone 点按时自动放大页面。 */
+  .search-panel .search-box input[type="search"],
+  .search-panel .field-filter select,
+  .page-jump input[type="number"] {
+    font-size: 16px;
+  }
+  .hero-hints a,
+  .mobile-nav summary,
+  .reading-sheet .drawer-tags a,
+  .back-to-catalog {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .mobile-nav summary {
+    min-width: 44px;
+    justify-content: center;
+  }
+  .poem-card,
+  .pagination {
+    font-size: 13px;
+  }
+  /* 长标题只在卡片内省略，不能把卡片撑出屏幕。 */
+  .poem-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .closing-calligraphy {
+    opacity: 0.12;
+    z-index: 0;
+  }
+  .closing-inner > div:first-child {
+    position: relative;
+    z-index: 1;
+  }
+  .page-jump {
+    flex-basis: 100%;
+    justify-content: center;
+  }
+  .reading-tools button,
+  .page-jump button {
+    min-height: 44px;
+  }
+  .reading-sheet .poem-body {
+    font-size: calc(17px * var(--reading-scale, 1));
+  }
+}
+/* 首屏以外的内容先不排版，长列表打开更快。 */
+.closing {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 270px;
+}

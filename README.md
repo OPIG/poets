@@ -16,7 +16,7 @@ poets/
 │   ├── db.py           # 数据库连接
 │   └── web/
 │       ├── templates/  # Jinja2：基础页、检索列表、独立作品页
-│       └── static/css/ # 按基础、首页、列表、阅读、响应式分层的 CSS
+│       └── static/     # css/ 按层维护，启动时合成一份；js/ 只做渐进增强
 ├── migrations/         # Alembic 历史迁移，必须提交到 Git
 ├── tests/              # API、SSR、导入及授权门禁测试与样本数据
 ├── archive/react-spa-v1/ # 旧 React/Vite 页面备份，不再运行
@@ -52,11 +52,20 @@ uv run poets-import verify           # 源数量、入库数量、检索索引�
 uv run uvicorn poets_catalog.api:app --host 127.0.0.1 --port 8000
 ```
 
-打开 <http://127.0.0.1:8000/>。首页 `/`、搜索 `/search?q=苏轼&field=author&genre=song_ci`、作品 `/works/{public_id}` 均返回已经包含内容的 HTML；不需要 JavaScript、Node 或前端构建。表单使用 GET，筛选、分页和作品链接均可复制。JSON 接口仍为 `/api/meta`、`/api/works` 和 `/api/works/{public_id}`。静态样式由 `/static/css/site.css` 加载。
+打开 <http://127.0.0.1:8000/>。首页 `/`、搜索 `/search?q=苏轼&field=author&genre=song_ci`、作品 `/works/{public_id}` 均返回已经包含内容的 HTML；不需要 JavaScript、Node 或前端构建。表单使用 GET，筛选、分页和作品链接均可复制。JSON 接口仍为 `/api/meta`、`/api/works` 和 `/api/works/{public_id}`。样式在启动时合成一份，以带内容摘要的 `/assets/` 地址长期缓存；改动 CSS 或 JS 后需重启进程。
 
-**注意版权门禁**：默认 `CATALOG_VIEW=preview`，仅本机回环地址可访问未审核内容，所有预览 HTML 均标记 `noindex,nofollow`，robots 禁止抓取，且不提供 sitemap。**不要通过公网反向代理暴露预览模式或原始数据库。** 正式公开前逐条完成权利审查，设置 `CATALOG_VIEW=public` 和 `SITE_URL=https://实际域名`，再部署只读站点。公开模式只渲染 `public_work_versions` 和有独立批准的作者简介，目前未审核时正常返回空馆藏。配置可信的 HTTPS `SITE_URL` 后，公开首页与获准作品页提供独立标题、描述、canonical 和 CreativeWork 结构化数据；检索页 `noindex`，`robots.txt` 指向仅包含获准作品的分页 sitemap。撤销授权后页面立即变为 404，sitemap 同步移除，响应为 `no-store`。
+**注意版权门禁**：默认 `CATALOG_VIEW=preview`，仅本机回环地址可访问未审核内容，所有预览 HTML 均标记 `noindex,nofollow`，robots 禁止抓取，且不提供 sitemap。**不要通过公网反向代理暴露预览模式或原始数据库。** 正式公开前逐条完成权利审查，设置 `CATALOG_VIEW=public` 和 `SITE_URL=https://实际域名`，再部署只读站点。公开模式只渲染 `public_work_versions` 和有独立批准的作者简介，目前未审核时正常返回空馆藏。配置可信的 HTTPS `SITE_URL` 后，公开首页与获准作品页提供独立标题、描述、canonical 和 CreativeWork 结构化数据；检索页 `noindex`，`robots.txt` 指向仅包含获准作品的分页 sitemap。撤销授权后页面立即变为 404，sitemap 同步移除；页面响应为 `private, no-cache`，每次打开都会重新核对，内容未变时返回 304（点“后退”时浏览器可能直接恢复访客刚看过的页面）。
 
 上游仓库采用 MIT 不代表其互联网来源的所有现代整理文字、作者简介及将来译文均已取得转载授权。详情页只轻量展示来源项目入口；数据库仍保存原 Git 提交和文件路径用于内部追溯。
+
+## 性能设计
+
+- `work_searches` 是**目录表**：列表、搜索和计数只读这张窄表。`work_id`、`genre`、`is_listed`、`public_until` 由数据库触发器随作品、版本、材料和审核变化同步，程序不要直接写入。
+- 目录表只给出候选和数量，**展示原文前仍经 `public_work_versions` 实时核对**，不得省略这一步。
+- `d41f7a90c2be` 迁移会锁表重建索引，**执行时须停止网站**；完成后运行 `VACUUM (ANALYZE) work_searches`。
+- `poets-import reindex` 会重新校正目录表。若绕过程序用 `TRUNCATE` 或关闭触发器改过数据，请执行一次。
+- 关键词按单字和相邻两字建索引（`char_grams`），一两个字的检索也不扫描全表。
+- 作品数量与翻页起点缓存 5 分钟，过期后由后台线程更新；撤下作品仍立即生效，只有总数会稍晚变化，这期间很靠后的页可能重复或漏掉个别作品。
 
 ## 验证
 

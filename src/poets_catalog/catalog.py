@@ -1,8 +1,11 @@
 """诗词读取层：API 与服务端页面共用同一套检索和版权可见性规则。"""
+import logging
+import threading
+import time
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
-from sqlalchemy import and_, column, func, or_, select, table
+from sqlalchemy import and_, column, func, literal, or_, select, table
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -12,7 +15,8 @@ from .models import (
     WorkSearch, WorkVersion,
 )
 
-PUBLIC_VERSIONS = table("public_work_versions", column("version_id"))
+PUBLIC_VERSIONS = table("public_work_versions", column("version_id"), column("work_id"),
+                        column("work_public_id"), column("genre"))
 PUBLIC_MATERIALS = table("public_materials", column("id"))
 GENRES = {"tang_poem": "唐诗", "song_poem": "宋诗", "song_ci": "宋词"}
 FIELDS = {"all", "author", "title", "tag"}
@@ -43,6 +47,41 @@ def github_source_links(url: str | None, revision: str | None, relative_path: st
 
 # 阅读站及检索 API 的默认分页条数；显式传入 size 仍可按 API 限制调整。
 DEFAULT_PAGE_SIZE = 20
+# 公开作品数量要关联全部作品才能算出，缓存一段时间；作品能否展示不走缓存，始终实时判断。
+COUNT_TTL_SECONDS = 600
+
+
+class CountCache:
+    """只缓存数量。过期后先返回旧值、由一个后台线程更新，避免多个访问同时重算拖垮数据库。"""
+
+    def __init__(self, compute, ttl: float = COUNT_TTL_SECONDS):
+        self._compute, self._ttl = compute, ttl
+        self._lock, self._value, self._until = threading.Lock(), None, 0.0
+
+    def _refresh(self):
+        try:
+            self._value = self._compute()
+            self._until = time.monotonic() + self._ttl
+        finally:
+            self._lock.release()
+
+    def _refresh_quietly(self):
+        try:
+            self._refresh()
+        except Exception:
+            self._until = time.monotonic() + 30  # 半分钟后再试，不让每个访问都重试
+            logging.getLogger(__name__).exception("更新公开作品数量失败，继续使用旧数量")
+
+    def get(self):
+        if self._value is None:
+            self._lock.acquire()
+            if self._value is None:
+                self._refresh()
+            else:
+                self._lock.release()
+        elif time.monotonic() >= self._until and self._lock.acquire(blocking=False):
+            threading.Thread(target=self._refresh_quietly, daemon=True).start()
+        return self._value
 
 
 class CatalogRepository:
@@ -51,36 +90,56 @@ class CatalogRepository:
     def __init__(self, db: Engine, mode: str):
         self.db = db
         self.mode = mode
+        # 预览模式需要立即看到改动；测试会传入带事务的连接，不能交给别的线程使用。
+        self._counts = CountCache(self._read_counts) if mode == "public" and isinstance(db, Engine) else None
 
-    def _base(self):
+    def _base(self, ordered: bool = False):
+        """ordered 用于按 id 翻页：逐首判断能否公开，取够一页就停，不必先关联全部作品。
+
+        数据库会严重低估公开作品的数量。直接关联视图时，它会把几十万首全部关联、排序后才取一页；
+        标量子查询不会被展开成关联，因此能沿主键顺序提前结束。
+        """
         stmt = (select(Work, WorkVersion, WorkSearch)
                 .join(WorkVersion, and_(WorkVersion.work_id == Work.id, WorkVersion.is_current.is_(True)))
                 .join(WorkSearch, WorkSearch.work_version_id == WorkVersion.id)
                 .where(Work.identity_status == "normal"))
-        if self.mode == "public":
+        if self.mode == "public" and ordered:
+            stmt = stmt.where(select(literal(True)).select_from(PUBLIC_VERSIONS)
+                              .where(PUBLIC_VERSIONS.c.version_id == WorkVersion.id)
+                              .correlate(WorkVersion).scalar_subquery())
+        elif self.mode == "public":
             stmt = stmt.join(PUBLIC_VERSIONS, PUBLIC_VERSIONS.c.version_id == WorkVersion.id)
         return stmt
 
-    def metadata(self):
-        """公开模式只统计已审核作品，避免首页泄露暂存数量。"""
+    def _read_counts(self):
+        """返回（各类别作品数，已索引版本数，版本总数）；公开模式只统计已审核作品。"""
         with Session(self.db) as session:
             if self.mode == "preview":
                 counts = dict(session.execute(select(Work.genre, func.count())
                     .where(Work.identity_status == "normal").group_by(Work.genre)).all())
             else:
-                visible = self._base().subquery()
-                counts = dict(session.execute(select(visible.c.genre, func.count()).group_by(visible.c.genre)).all())
+                counts = dict(session.execute(select(PUBLIC_VERSIONS.c.genre, func.count())
+                    .join(WorkSearch, WorkSearch.work_version_id == PUBLIC_VERSIONS.c.version_id)
+                    .group_by(PUBLIC_VERSIONS.c.genre)).all())
             indexed = session.scalar(select(func.count()).select_from(WorkSearch)) or 0
             versions = session.scalar(select(func.count()).select_from(WorkVersion)) or 0
+        return counts, indexed, versions
+
+    def metadata(self):
+        """公开模式只统计已审核作品，避免首页泄露暂存数量；数量最多延迟 COUNT_TTL_SECONDS。"""
+        counts, indexed, versions = self._counts.get() if self._counts else self._read_counts()
         return {"mode": self.mode, "counts": {key: counts.get(key, 0) for key in GENRES},
                 "total": sum(counts.values()), "indexed_versions": indexed, "versions": versions}
 
     def search(self, q: str = "", field: str = "all", genre: str = "all", page: int = 1, size: int = DEFAULT_PAGE_SIZE):
         """作者／标题／标签 OR 命中；类别 AND 筛选；原文不参与关键词检索。"""
+        browsing = not q.strip()
+        # 先取数量再打开会话：不能占着一个连接去等另一个连接算数量，否则并发时会耗尽连接池。
+        counts = self._counts.get()[0] if browsing and self._counts else None
         with Session(self.db) as session:
-            if not session.scalar(select(func.count()).select_from(WorkSearch)):
+            if session.scalar(select(WorkSearch.work_version_id).limit(1)) is None:
                 raise SearchIndexMissing()
-            stmt = self._base()
+            stmt = self._base(ordered=browsing)
             if genre != "all":
                 stmt = stmt.where(Work.genre == genre)
             if q.strip():
@@ -96,6 +155,8 @@ class CatalogRepository:
                 if genre != "all":
                     count_stmt = count_stmt.where(Work.genre == genre)
                 total = session.scalar(count_stmt) or 0
+            elif counts is not None:
+                total = sum(counts.values()) if genre == "all" else counts.get(genre, 0)
             else:
                 total = session.scalar(select(func.count()).select_from(stmt.order_by(None).subquery())) or 0
             rows = session.execute(stmt.order_by(Work.id).limit(size).offset((page - 1) * size)).all()
@@ -149,5 +210,7 @@ class CatalogRepository:
         if self.mode != "public":
             return []
         with Session(self.db) as session:
-            stmt = self._base().with_only_columns(Work.public_id).order_by(Work.id).offset(offset).limit(limit)
+            stmt = (select(PUBLIC_VERSIONS.c.work_public_id)
+                    .join(WorkSearch, WorkSearch.work_version_id == PUBLIC_VERSIONS.c.version_id)
+                    .order_by(PUBLIC_VERSIONS.c.work_id).offset(offset).limit(limit))
             return [str(item) for item in session.scalars(stmt)]
